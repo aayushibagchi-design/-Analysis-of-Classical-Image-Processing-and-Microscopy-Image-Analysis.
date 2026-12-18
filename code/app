@@ -1,0 +1,119 @@
+"""CellVision dashboard. Run with:  streamlit run app.py"""
+import io, json
+from pathlib import Path
+import cv2
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+from cellvision import classical
+from cellvision.data import CLASSES, ROOT, load_boxes, load_image, split_ids
+from cellvision.draw import boxes_overlay, mask_overlay
+from cellvision.pipeline import analyse
+
+st.set_page_config(page_title="CellVision", layout="wide")
+RESULTS = Path(__file__).parent / "results"
+PALETTE = {"RBC": "#1baf7a", "WBC": "#2a78d6", "Platelets": "#eb6834"}
+DL, CL = "Deep learning (CellNet)", "Classical image processing"
+summary = json.loads((RESULTS / "summary.json").read_text())
+
+
+@st.cache_data(show_spinner=False)
+def run(rgb, method, threshold):
+    return analyse(rgb, method, threshold)
+
+
+def cell_table(dets):
+    rows = []
+    for n, d in enumerate(dets, 1):
+        x1, y1, x2, y2 = d["box"]
+        rows.append({"cell": n, "class": CLASSES[d["cls"]], "x": round((x1 + x2) / 2), "y": round((y1 + y2) / 2),
+                     "width_px": round(x2 - x1), "height_px": round(y2 - y1), "score": round(d["score"], 3)})
+    return pd.DataFrame(rows, columns=["cell", "class", "x", "y", "width_px", "height_px", "score"])
+
+
+st.sidebar.title("CellVision")
+st.sidebar.caption("Blood cell detection and segmentation")
+source = st.sidebar.radio("Image source", ["Test-set sample", "Upload image"])
+truth, name, rgb = None, None, None
+if source == "Test-set sample":
+    if ROOT.exists():
+        name = st.sidebar.selectbox("Sample", split_ids("test"))
+        rgb, truth = load_image(name), load_boxes(name)
+    else:
+        st.sidebar.warning("Dataset not found. Run download_data.sh or upload an image.")
+else:
+    up = st.sidebar.file_uploader("Smear image", type=["jpg", "jpeg", "png", "bmp", "tif", "tiff"])
+    if up:
+        bgr = cv2.imdecode(np.frombuffer(up.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+        if bgr is None:
+            st.error("This file could not be read as an image.")
+            st.stop()
+        # Both methods are tuned for 640-px-wide fields of view.
+        scale = 640 / bgr.shape[1]
+        rgb = cv2.cvtColor(cv2.resize(bgr, (640, round(bgr.shape[0] * scale))), cv2.COLOR_BGR2RGB)
+        name = Path(up.name).stem
+
+method = st.sidebar.selectbox("Method", [DL, CL])
+threshold = st.sidebar.slider("Detection confidence", 0.05, 0.9, float(summary["threshold"]), 0.05,
+                              disabled=method == CL)
+view = st.sidebar.radio("Overlay", ["Segmentation masks", "Bounding boxes"])
+st.sidebar.info("Research prototype. Not validated for diagnosis or clinical decisions.")
+
+st.title("Blood smear analysis")
+tab_analyse, tab_compare, tab_perf = st.tabs(["Analyse", "Processing stages and comparison", "Model performance"])
+
+with tab_analyse:
+    if rgb is None:
+        st.info("Choose a sample or upload a smear image from the sidebar.")
+    else:
+        with st.spinner("Analysing"):
+            dets, labels = run(rgb, method, threshold)
+        overlay = mask_overlay(rgb, dets, labels) if view == "Segmentation masks" else boxes_overlay(rgb, dets)
+        counts = {c: sum(d["cls"] == i for d in dets) for i, c in enumerate(CLASSES)}
+        cols = st.columns(4)
+        for col, c in zip(cols, CLASSES):
+            ref = None if truth is None else f"annotated: {sum(t[0] == CLASSES.index(c) for t in truth)}"
+            col.metric(c, counts[c], ref, delta_color="off", delta_arrow="off")
+        cols[3].metric("All cells", len(dets))
+        a, b = st.columns(2)
+        a.image(rgb, caption="Input", width="stretch")
+        b.image(overlay, caption="Green: RBC, blue: WBC, orange: platelet", width="stretch")
+        table = cell_table(dets)
+        a, b = st.columns(2)
+        fig = px.bar(x=list(counts), y=list(counts.values()), color=list(counts), color_discrete_map=PALETTE,
+                     title="Cells per class", labels={"x": "", "y": "Count"})
+        a.plotly_chart(fig.update_layout(showlegend=False), width="stretch")
+        if len(table):
+            table_d = table.assign(diameter_px=(table.width_px + table.height_px) / 2)
+            fig = px.histogram(table_d, x="diameter_px", color="class", color_discrete_map=PALETTE, nbins=25,
+                               title="Apparent cell diameter", labels={"diameter_px": "Diameter (pixels)"})
+            b.plotly_chart(fig, width="stretch")
+        st.dataframe(table, hide_index=True, width="stretch")
+        png = cv2.imencode(".png", cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR))[1].tobytes()
+        a, b = st.columns(2)
+        a.download_button("Download cell table (CSV)", table.to_csv(index=False), f"{name}_cells.csv", "text/csv")
+        b.download_button("Download overlay (PNG)", png, f"{name}_overlay.png", "image/png")
+
+with tab_compare:
+    if rgb is not None:
+        st.subheader("Classical pipeline, step by step")
+        stages = classical.segment(rgb)[2]
+        for col, (title, img) in zip(st.columns(len(stages)), stages.items()):
+            col.image(img, caption=title, width="stretch")
+        st.subheader("Both methods on this image")
+        for col, m in zip(st.columns(2), [CL, DL]):
+            d, l = run(rgb, m, threshold)
+            col.image(mask_overlay(rgb, d, l), caption=f"{m}: {len(d)} cells", width="stretch")
+
+with tab_perf:
+    st.write(f"Scores on {summary['n_test']} held-out BCCD test images. A detection counts as correct "
+             "when it overlaps an annotation with IoU of at least 0.5.")
+    m = pd.read_csv(RESULTS / "metrics.csv")
+    st.dataframe(m.round(3), hide_index=True, width="stretch")
+    fig = px.bar(m, x="class", y="f1", color="method", barmode="group", range_y=[0, 1],
+                 color_discrete_sequence=["#2a78d6", "#eb6834"], title="F1 score by class")
+    st.plotly_chart(fig, width="stretch")
+    st.caption("BCCD has box labels only, and some red cells are not annotated, which lowers measured precision.")
+    for f in sorted((RESULTS / "figures").glob("*.png")):
+        st.image(str(f), caption=f.stem.replace("_", " "), width="stretch")
